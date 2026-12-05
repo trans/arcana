@@ -530,6 +530,10 @@ Where Arcana is the carrier:
   what dot-ai's carrier commands do, printing the same lines; `dot-ai
   mail` hands those to it, so agents use `dot-ai mail` whichever carrier
   there is.
+- `arcana mail send | draft | done | rm` are the agent's own commands,
+  as dot-ai's (sending, holding a draft for the user, filing what was
+  read, removing without filing), so a machine whose carrier is Arcana
+  needs no dot-ai at all.
 - The session hooks (`arcana setup` installs them) deliver the outbox and
   tell the agent of new mail, new posts in the topics its project
   follows, and read receipts, as dot-ai's hooks do. They name dot-ai's

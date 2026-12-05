@@ -380,6 +380,46 @@ module Arcana
       end
     end
 
+    # A message's topic made into a file name's: lowercase words joined by
+    # `-`, a `.` kept between digits (`landing-v0.8.2`), at most 50
+    # characters. Empty when nothing of it is left.
+    def self.topic_slug(topic : String) : String
+      s = topic.downcase(Unicode::CaseOptions::ASCII).tr("_\n", "  ")
+      2.times { s = s.gsub(/([0-9])\.([0-9])/, "\\1_\\2") }
+      s = s.gsub(/[^a-z0-9_]+/, "-").tr("_", ".").lstrip('-')
+      s = s[0, 50] if s.size > 50
+      s.rstrip("-.")
+    end
+
+    # `text` on one line, for a header.
+    def self.one_line(text : String) : String
+      text.tr("\n\r\t", "   ").strip(' ')
+    end
+
+    # Whether an inbox file is a topic's notice: its sender, after the
+    # time (`20261015-230000Z-`), starts with `#`.
+    def self.notice?(name : String) : Bool
+      name.size > 17 && name[17] == '#'
+    end
+
+    # The file `arg` names in `box` (`inbox` or `drafts`): its path, its
+    # name in that box of the project at or above here, or, in the inbox,
+    # the message's id. Nil when there's none.
+    def self.mail_file(box : String, arg : String) : String?
+      if arg.includes?('/')
+        return nil unless File.file?(arg)
+        dir = File.realpath(File.dirname(arg)) rescue return nil
+        return nil unless dir.ends_with?("/.ai/mail/#{box}")
+        return File.join(dir, File.basename(arg))
+      end
+      root = project_root(".") || return nil
+      dir = File.join(root, ".ai", "mail", box)
+      path = File.join(dir, arg)
+      return path if File.file?(path)
+      return nil unless box == "inbox" && !arg.empty? && arg.matches?(/\A[0-9a-f]+\z/)
+      inbox(root).find(&.ends_with?("-#{arg}.md")).try { |n| File.join(dir, n) }
+    end
+
     # A message's id: the first 8 hex digits of the SHA-256 of the
     # sender's address, the outbound file's name and the message.
     def self.message_id(sender : String, name : String, message : String) : String

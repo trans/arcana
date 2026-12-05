@@ -455,7 +455,7 @@ module Arcana
       found = Mail.dot_ai
       d = found || "dot-ai"
       notes = if Mail.carrier?
-                how = found ? "post with `#{d} mail send '#topic' TOPIC`, the message on standard input" : "write it into `.ai/mail/outbox/`"
+                how = "post with `#{found || "arcana"} mail send '#topic' TOPIC`, the message on standard input"
                 {"arcana_publish" => "A `#topic` kept as files on this machine (the dot-ai skill's Topics) " \
                                      "is not for this tool, which refuses it: #{how}."}
               elsif Mail.dot_ai?
@@ -489,7 +489,8 @@ module Arcana
       carrier = Mail.carrier
       ours = carrier == Mail::NAME
       return nil unless ours || Mail.dot_ai?
-      d = Mail.dot_ai
+      # Arcana's own commands where it carries the mail and there's no dot-ai
+      d = Mail.dot_ai || (ours ? "arcana" : nil)
       said = carrier == "local" ? "local, the default (git config ai.carrier sets another)" : "#{carrier} (git config ai.carrier)"
       if to.starts_with?('#')
         how = d ? "post it with #{d} mail send '#{to}' TOPIC, the message on standard input" : "write it into .ai/mail/outbox/ addressed to #{to}"

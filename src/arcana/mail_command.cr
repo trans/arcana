@@ -3,14 +3,29 @@ require "./mail"
 
 module Arcana
   module Mail
-    # `arcana mail <command>`: the carrier's commands of `dot-ai mail`, for
-    # a machine whose carrier is Arcana (dot-ai hands them over). Each
-    # prints what dot-ai's does.
+    # `arcana mail <command>`: `dot-ai mail`'s commands, for a machine
+    # whose carrier is Arcana. dot-ai hands it the carrier's (`deliver`,
+    # `topic`, `read`, `receipts`); the agent's own (`send`, `draft`,
+    # `done`, `rm`) are here too, so a machine needs no dot-ai. Each
+    # prints what dot-ai's does, naming `arcana mail` where dot-ai's names
+    # `dot-ai mail`.
     module Command
       USAGE = <<-USAGE
-        arcana mail: deliver .ai/ mail between the projects on this machine,
-        as its carrier (git config --global ai.carrier arcana)
+        arcana mail: .ai/ mail between the projects on this machine, with
+        Arcana as its carrier (git config --global ai.carrier arcana)
 
+          arcana mail send ADDRESS TOPIC [--re ID] [DIR] <MESSAGE
+                                       send MESSAGE (standard input) to ADDRESS, @handle
+                                       or '#topic', about TOPIC (a few words); --re: the
+                                       id of the message it answers, or #topic:N
+          arcana mail draft ADDRESS TOPIC [--re ID] [--why WHY] [--by WHO] [DIR] <MESSAGE
+                                       the same, kept in .ai/mail/drafts/ instead: --why
+                                       it waits on the user, or --by the helper who wrote it
+          arcana mail send NAME        send a draft (once the user approves, or the lead
+                                       has reviewed it)
+          arcana mail done NAME...     file messages dealt with under .ai/mail/received/
+          arcana mail rm NAME...       remove messages from the inbox (or drafts)
+                                       without filing them
           arcana mail deliver [DIR]    deliver the outbox of the project at or above DIR
           arcana mail check [DIR]      list its inbox, oldest first (exit 1 when empty)
           arcana mail topic [TOPIC DESCRIPTION]
@@ -23,18 +38,22 @@ module Arcana
           arcana mail find [ADDRESS]   where ADDRESS's project is, or every project found
 
         A topic is written '#name' (quoted: the shell takes a bare # as a comment)
-        or just name.
+        or just name. NAME is a message's file name, its path, or its id.
         USAGE
 
       class Die < Exception; end
 
       # Returns the process exit code.
-      def self.run(args : Array(String), output : IO = STDOUT, error : IO = STDERR) : Int32
+      def self.run(args : Array(String), output : IO = STDOUT, error : IO = STDERR, input : IO = STDIN) : Int32
         rest = args[1..]? || [] of String
         unless {"help", "-h", "--help", nil}.includes?(args[0]?)
           Mail.repo_settings(".").each { |l| error.puts "arcana mail: #{l}" }
         end
         case args[0]?
+        when "send"     then send(rest, input, output, error)
+        when "draft"    then compose("draft", rest, input, output, error)
+        when "done"     then done(rest, output, error)
+        when "rm"       then rm(rest, output, error)
         when "deliver"  then deliver(rest, output, error)
         when "check"    then check(rest, output)
         when "topic"    then topic(rest, output)
@@ -69,12 +88,178 @@ module Arcana
 
       private def self.deliver(args : Array(String), output : IO, error : IO) : Int32
         only_ours
-        root = root_of(args[0]? || ".")
+        deliver_root(root_of(args[0]? || "."), output, error)
+      end
+
+      private def self.deliver_root(root : String, output : IO, error : IO) : Int32
         buffer = IO::Memory.new
         Mail.deliver(root, buffer, error)
         text = buffer.to_s
         output.print(text.empty? ? "nothing in the outbox\n" : text)
         text.lines.any? { |l| l.starts_with?("error: ") || l.starts_with?("left in the outbox: ") } ? 1 : 0
+      end
+
+      # `send NAME` sends a draft; `send ADDRESS TOPIC ...` a new message.
+      private def self.send(args : Array(String), input : IO, output : IO, error : IO) : Int32
+        if args.size == 1 && !args[0].starts_with?('@') && !args[0].starts_with?('#') && !args[0].starts_with?('-')
+          send_draft(args[0], output, error)
+        else
+          compose("send", args, input, output, error)
+        end
+      end
+
+      # Writes a message, read from `input`, to the outbox (`mode` send)
+      # or drafts (`mode` draft), then delivers what it sent.
+      private def self.compose(mode : String, args : Array(String), input : IO, output : IO, error : IO) : Int32
+        only_ours
+        draft = mode == "draft"
+        to = topic = re = why = by = nil
+        dir = "."
+        i = 0
+        while i < args.size
+          a = args[i]
+          flag, eq, value = a.partition('=')
+          if {"--re", "--why", "--by"}.includes?(flag)
+            die "#{a} is for a draft: arcana mail draft" if flag != "--re" && !draft
+            unless eq == "="
+              value = args[i + 1]? || ""
+              i += 1
+            end
+            case flag
+            when "--re"  then re = value
+            when "--why" then why = value
+            else              by = value
+            end
+          elsif to.nil?
+            to = a
+          elsif topic.nil?
+            topic = a
+          else
+            dir = a
+          end
+          i += 1
+        end
+        unless to && topic && !to.empty? && !topic.empty?
+          die draft ? "usage: arcana mail draft ADDRESS TOPIC [--re ID] [--why WHY] [--by WHO] [DIR] <MESSAGE" : "usage: arcana mail send ADDRESS TOPIC [--re ID] [DIR] <MESSAGE, or arcana mail send NAME for a draft"
+        end
+        if to.starts_with?('#')
+          die "#{to} isn't a topic's address" unless Mail.topic_ok?(to.lchop('#'))
+        else
+          to = "@#{to.lchop('@')}"
+          die "#{to} isn't an address" unless to.matches?(AGENT)
+        end
+        slug = Mail.topic_slug(topic)
+        die "TOPIC says what the message is about, in a few words" if slug.empty?
+        die "--re takes the id of the message it answers (its Id: line), or a topic's post (#topic:N)" if re && !re.empty? && !Mail.re_ok?(re)
+        why = Mail.one_line(why || "")
+        by = Mail.one_line(by || "")
+        root = root_of(dir)
+        die "the message goes on standard input" if input.is_a?(IO::FileDescriptor) && input.tty?
+        message = input.gets_to_end
+        die "the message is empty" if message.strip.empty?
+        message += "\n" unless message.ends_with?('\n')
+        mail = File.join(root, ".ai", "mail")
+        box = File.join(mail, draft ? "drafts" : "outbox")
+        Dir.mkdir_p(box) rescue die("couldn't make #{box}")
+        # A name no message of this project's has yet
+        name = nil
+        3.times do |try|
+          sleep 1.second if try > 0
+          n = "#{Time.utc.to_s("%Y%m%d-%H%M%SZ")}-#{to}--#{slug}.md"
+          unless {"drafts", "outbox", "sent"}.any? { |b| File.exists?(File.join(mail, b, n)) }
+            name = n
+            break
+          end
+        end
+        die "couldn't find a name for it in #{box}" unless name
+        text = String.build do |io|
+          io << "By: " << by << "\n" unless by.empty?
+          io << "Held: " << why << "\n" unless why.empty?
+          io << "Re: " << re << "\n" if re && !re.empty?
+          io << "\n" unless by.empty? && why.empty? && (re.nil? || re.empty?)
+          io << message
+        end
+        die "couldn't write #{box}/#{name}" unless Mail.write_hidden(box, name, text)
+        if !draft
+          deliver_root(root, output, error)
+        elsif !by.empty?
+          output.puts "drafted: #{name}, in .ai/mail/drafts/, for the lead to review and send (arcana mail send #{name})"
+          0
+        else
+          output.puts "drafted: #{name}, in .ai/mail/drafts/: tell the user; once they approve, arcana mail send #{name}"
+          0
+        end
+      end
+
+      # Sends the draft `arg`: moves it to the outbox without its `Held:`
+      # line (a `By:` line stays: it's the record), and delivers.
+      private def self.send_draft(arg : String, output : IO, error : IO) : Int32
+        only_ours
+        f = Mail.mail_file("drafts", arg) ||
+            die("no draft #{arg} in .ai/mail/drafts/ (a new message takes an address and a topic: arcana mail send ADDRESS TOPIC)")
+        name = File.basename(f)
+        mail = File.dirname(File.dirname(f))
+        box = File.join(mail, "outbox")
+        die "#{name} is in the outbox already" if File.exists?(File.join(box, name))
+        header, body = Mail.layout(File.read(f))
+        header = header.reject(&.starts_with?("Held: "))
+        text = header.empty? ? body : "#{header.join}\n#{body}"
+        Dir.mkdir_p(box) rescue nil
+        die "couldn't move #{name} to the outbox" unless Mail.write_hidden(box, name, text)
+        File.delete(f)
+        deliver_root(File.dirname(File.dirname(mail)), output, error)
+      end
+
+      private def self.done(args : Array(String), output : IO, error : IO) : Int32
+        only_ours
+        die "usage: arcana mail done NAME..." if args.empty?
+        ok = 0
+        args.each do |a|
+          unless f = Mail.mail_file("inbox", a)
+            error.puts "arcana mail: no message #{a} in .ai/mail/inbox/"
+            ok = 1
+            next
+          end
+          name = File.basename(f)
+          received = File.join(File.dirname(File.dirname(f)), "received")
+          if Mail.notice?(name)
+            File.delete(f)
+            output.puts "removed: #{name}: a notice from a topic isn't filed"
+          elsif File.exists?(File.join(received, name))
+            File.delete(f)
+            output.puts "removed: #{name}: it was filed already"
+          else
+            begin
+              Dir.mkdir_p(received)
+              File.rename(f, File.join(received, name))
+              output.puts "filed: .ai/mail/received/#{name}: commit it with the notes it went into"
+            rescue
+              error.puts "arcana mail: couldn't move #{name} to #{received}/"
+              ok = 1
+            end
+          end
+        end
+        ok
+      end
+
+      private def self.rm(args : Array(String), output : IO, error : IO) : Int32
+        only_ours
+        die "usage: arcana mail rm NAME..." if args.empty?
+        ok = 0
+        args.each do |a|
+          if f = Mail.mail_file("inbox", a)
+            name = File.basename(f)
+            File.delete(f)
+            output.puts Mail.notice?(name) ? "removed: #{name}" : "removed: #{name}, not filed: its sender's receipt says so"
+          elsif f = Mail.mail_file("drafts", a)
+            File.delete(f)
+            output.puts "removed: #{File.basename(f)} from .ai/mail/drafts/: never sent"
+          else
+            error.puts "arcana mail: no message #{a} in .ai/mail/inbox/ or .ai/mail/drafts/"
+            ok = 1
+          end
+        end
+        ok
       end
 
       private def self.check(args : Array(String), output : IO) : Int32
@@ -258,8 +443,8 @@ module Arcana
             say << "Process " << (fresh.size == 1 ? "it" : "them, oldest first,") <<
               " as the dot-ai skill says (Processing the inbox), filing each with: " << d << " mail done NAME\n"
           else
-            say << "Read " << (fresh.size == 1 ? "it" : "them, oldest first") << "; once each is handled, " \
-              "move it to .ai/mail/received/ and commit it with the notes it went into.\n"
+            say << "Process " << (fresh.size == 1 ? "it" : "them, oldest first,") <<
+              " as the dot-ai spec says (Processing the inbox), filing each with: arcana mail done NAME\n"
           end
         end
 

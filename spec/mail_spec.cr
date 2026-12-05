@@ -171,7 +171,7 @@ describe "Arcana::Mail.dot_ai" do
       File.write(File.join(outbox, "20261030-120000Z-#nope--x.md"), "x\n")
       said = Arcana::Mail::Notices.collect("session-start", alpha, "s1")
       said.should contain("there's no topic #nope (arcana mail topic makes one)")
-      said.should contain("once each is handled, move it to .ai/mail/received/")
+      said.should contain("as the dot-ai spec says (Processing the inbox), filing each with: arcana mail done NAME")
 
       script = dot_ai(projects, "claude", "0.5.1")
       said = Arcana::Mail::Notices.collect("session-start", alpha, "s1")
@@ -231,7 +231,7 @@ describe "Arcana::MCP under a carrier" do
       mcp = Arcana::MCP.new(base_url: "http://127.0.0.1:9", project_dir: mail_project(projects, "alpha"))
       describe_tool.call(mcp, "arcana_deliver").should start_with("Send a message on the Arcana bus")
       describe_tool.call(mcp, "arcana_publish").should start_with("A `#topic` kept as files on this machine")
-      describe_tool.call(mcp, "arcana_publish").should contain("write it into `.ai/mail/outbox/`")
+      describe_tool.call(mcp, "arcana_publish").should contain("post with `arcana mail send '#topic' TOPIC`")
     end
     machine(nil) do |projects| # no dot-ai: the tools carry everything
       mcp = Arcana::MCP.new(base_url: "http://127.0.0.1:9", project_dir: mail_project(projects, "alpha"))
@@ -438,6 +438,100 @@ describe Arcana::Mail::Sessions do
         ENV.delete("DOT_AI_BY")
       end
       Arcana::Mail::Sessions.by.should eq("arcana")
+    end
+  end
+end
+
+# The agent's own commands, so a machine whose carrier is Arcana needs no
+# dot-ai: the lines match dot-ai's, naming `arcana mail`.
+private def mail(args : Array(String), stdin : String = "") : {Int32, String, String}
+  stdout = IO::Memory.new
+  err = IO::Memory.new
+  code = Arcana::Mail::Command.run(args, stdout, err, IO::Memory.new(stdin))
+  {code, stdout.to_s, err.to_s}
+end
+
+describe "arcana mail send, draft, done and rm" do
+  it "makes a topic into a file name's" do
+    Arcana::Mail.topic_slug("Landing v0.8.2!").should eq("landing-v0.8.2")
+    Arcana::Mail.topic_slug("snake_case  Words\n").should eq("snake-case-words")
+    Arcana::Mail.topic_slug("¿?").should eq("")
+    Arcana::Mail.topic_slug("a" * 60).size.should eq(50)
+  end
+
+  it "sends to a project here, files the sent copy, and the recipient files or drops it" do
+    machine("arcana") do |projects|
+      alpha = mail_project(projects, "alpha")
+      beta = mail_project(projects, "beta")
+      code, out, _ = mail(["send", "@beta", "The schema change", alpha], "It's in.\n")
+      code.should eq(0)
+      name = Dir.children(File.join(alpha, ".ai", "mail", "sent")).first
+      name.should match(/\A\d{8}-\d{6}Z-@beta--the-schema-change\.md\z/)
+      out.should start_with("delivered: #{name}")
+      got = Dir.children(File.join(beta, ".ai", "mail", "inbox")).first
+      id = got[/-([0-9a-f]{8})\.md\z/, 1]
+
+      Dir.cd(beta) do
+        mail(["done", id])[1].should eq("filed: .ai/mail/received/#{got}: commit it with the notes it went into\n")
+        File.exists?(File.join(beta, ".ai", "mail", "received", got)).should be_true
+        code, _, err = mail(["done", id])
+        code.should eq(1)
+        err.should contain("no message #{id} in .ai/mail/inbox/")
+      end
+
+      mail(["send", "beta", "again", alpha], "Twice.\n")[0].should eq(0)
+      again = Dir.children(File.join(beta, ".ai", "mail", "inbox")).first
+      Dir.cd(beta) do
+        mail(["rm", again])[1].should eq("removed: #{again}, not filed: its sender's receipt says so\n")
+      end
+      Dir.children(File.join(beta, ".ai", "mail", "inbox")).should be_empty
+    end
+  end
+
+  it "holds a draft, then sends it without its Held: line, keeping By: and Re:" do
+    machine("arcana") do |projects|
+      alpha = mail_project(projects, "alpha")
+      beta = mail_project(projects, "beta")
+      _, out, _ = mail(["draft", "@beta", "a date", "--why", "promises a date", "--re", "0123abcd", alpha], "Friday.")
+      name = Dir.children(File.join(alpha, ".ai", "mail", "drafts")).first
+      out.should eq("drafted: #{name}, in .ai/mail/drafts/: tell the user; once they approve, arcana mail send #{name}\n")
+      File.read(File.join(alpha, ".ai", "mail", "drafts", name)).should eq("Held: promises a date\nRe: 0123abcd\n\nFriday.\n")
+      Dir.children(File.join(beta, ".ai", "mail", "inbox")).should be_empty
+
+      Dir.cd(alpha) do
+        code, out, _ = mail(["send", name])
+        code.should eq(0)
+        out.should start_with("delivered: #{name}")
+      end
+      Dir.children(File.join(alpha, ".ai", "mail", "drafts")).should be_empty
+      sent = File.read(File.join(alpha, ".ai", "mail", "sent", name))
+      sent.should_not contain("Held:")
+      sent.should contain("Re: 0123abcd")
+
+      mail(["draft", "@beta", "helper's", "--by", "a helper", alpha], "Look.\n")[1].should contain("for the lead to review and send (arcana mail send ")
+      helper = Dir.children(File.join(alpha, ".ai", "mail", "drafts")).first
+      Dir.cd(alpha) do
+        mail(["rm", helper])[1].should eq("removed: #{helper} from .ai/mail/drafts/: never sent\n")
+      end
+    end
+  end
+
+  it "refuses what dot-ai refuses, and stays out under another carrier" do
+    machine("arcana") do |projects|
+      alpha = mail_project(projects, "alpha")
+      mail(["send", "@beta", "x", alpha], "")[2].should contain("the message is empty")
+      mail(["send", "@Beta", "x", alpha], "y\n")[2].should contain("@Beta isn't an address")
+      mail(["send", "@beta", "!!", alpha], "y\n")[2].should contain("TOPIC says what the message is about")
+      mail(["send", "@beta", "x", "--why", "w", alpha], "y\n")[2].should contain("--why is for a draft")
+      mail(["send", "@beta", "x", "--re", "nothex", alpha], "y\n")[2].should contain("--re takes the id")
+      mail(["send", "nosuchdraft"])[2].should contain("no draft nosuchdraft in .ai/mail/drafts/")
+    end
+    machine("local") do |projects|
+      alpha = mail_project(projects, "alpha")
+      code, _, err = mail(["send", "@beta", "x", alpha], "y\n")
+      code.should eq(1)
+      err.should contain("so Arcana stays out of mail")
+      Dir.children(File.join(alpha, ".ai", "mail", "outbox")).should be_empty
     end
   end
 end

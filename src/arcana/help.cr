@@ -86,7 +86,8 @@ module Arcana
         `ai.carrier`: `local`, the default, is dot-ai itself; `arcana` is
         Arcana) delivers it. Where the carrier isn't Arcana,
         `arcana_deliver` to such a project and `arcana_publish` to a
-        `#topic` are refused, and Arcana writes no mail files.
+        `#topic` are refused, and Arcana writes no mail files. Where it
+        is, `arcana mail send` does the same without dot-ai.
         Without dot-ai, these tools carry all mail. Services, and agents
         found only on the bus, are reached with these tools either way.
         MD
