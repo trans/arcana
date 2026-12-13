@@ -563,6 +563,29 @@ Arcana doesn't need dot-ai. On a machine without it, nothing else would
 carry mail, so the bridge sends it all over the bus, and each project's
 session hooks write what comes for it into its `.ai/mail/inbox/`.
 
+## Machines peering (federation, in progress)
+
+Each machine runs its own Arcana, and they peer: there's no central
+bus. So far peers exchange the handles each hosts; mail between them
+comes next.
+
+```
+arcana node init laptop --listen 192.168.1.10:19119   # once per machine
+arcana node                                           # its name, key, listener, peers
+arcana node peer server http://192.168.1.20:19119 ed25519:...   # the other's, from its `arcana node`
+arcana node handles                                   # who hosts what, and any handle on two nodes
+```
+
+A node's name is yours to choose (it shows in mail records), and its
+key (`node.key` in `ARCANA_STATE_DIR`) is its own, not a project's.
+Peers talk on a listener apart from the local API (by default
+127.0.0.1:19119, this machine only; an ssh tunnel works too). Every
+request there is signed with the calling node's key and every reply
+with the answering node's, and each side takes a handle list only from
+a peer listed under that key. A handle two nodes host is reported: with
+the same project key it's one project in two places, with different
+keys two projects.
+
 ## MCP Bridge
 
 Connects Claude Code (or any MCP client) to the Arcana bus via stdio:

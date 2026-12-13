@@ -23,6 +23,9 @@ when "hook"
 when "mail"
   # Mail between projects, where Arcana is the carrier (git config ai.carrier).
   exit Arcana::Mail::Command.run(ARGV)
+when "node"
+  # This machine's Arcana as a node, peering with others' (federation).
+  exit Arcana::Node::Command.run(ARGV)
 when "tell"
   # The carrier's tell for a session whose runner is Arcana (the dot-ai
   # spec's Runners): 0 told at its turn's end, 3 not open, 4 can't push.
@@ -45,6 +48,7 @@ when "help", "--help", "-h"
     setup   User/machine setup — install hooks + allow-rules + MCP registration
     hook    Run a session hook: hook <session-start|stop|prompt|session-end> [--agent claude|codex]
     mail    Mail between projects, where Arcana is the carrier: mail help
+    node    This machine as a node, peering with other machines': node help
     tell    Tell session ID, whose runner is Arcana, that mail has come: tell ID
     version Show version
 
@@ -739,6 +743,19 @@ if events_backend
   end
 end
 
+# -- Federation: this machine as a node, if `arcana node init` made it one --
+
+node = begin
+  Arcana::Node::Runtime.load(state_dir, dir)
+rescue node_error : Arcana::Error
+  STDERR.puts "Node: #{node_error.message}; not peering"
+  nil
+end
+if node
+  node.start
+  node.run
+end
+
 live_services = dir.list.select(&.kind.service?).map(&.address).sort
 live_agents = dir.list.select(&.kind.agent?).map(&.address).sort
 
@@ -752,6 +769,10 @@ STDERR.puts "  Services:  #{live_services.empty? ? "(none)" : live_services.join
 STDERR.puts "  Agents:    #{live_agents.empty? ? "(none)" : live_agents.join(", ")}"
 STDERR.puts "  Directory: #{dir.list.size} listings"
 STDERR.puts "  Snapshot:  #{snapshot_file}"
+if node
+  nh, np = node.config.listen_at
+  STDERR.puts "  Node:      #{node.name}, peers on #{nh}:#{np} (#{node.config.peers.keys.sort.join(", ").presence || "none listed"})"
+end
 if backend = events_backend
   STDERR.puts "  Events:    #{backend.log_dir}"
 end
