@@ -751,9 +751,16 @@ rescue node_error : Arcana::Error
   STDERR.puts "Node: #{node_error.message}; not peering"
   nil
 end
-if node
-  node.start
-  node.run
+if node_runtime = node
+  node_runtime.start
+  node_runtime.run
+  # A registration may change what this node hosts: tell the peers now
+  saver = server.state_saver
+  server.state_saver = ->{
+    saver.try &.call
+    node_runtime.changed
+    nil
+  }
 end
 
 live_services = dir.list.select(&.kind.service?).map(&.address).sort

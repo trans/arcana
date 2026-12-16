@@ -566,8 +566,11 @@ session hooks write what comes for it into its `.ai/mail/inbox/`.
 ## Machines peering (federation, in progress)
 
 Each machine runs its own Arcana, and they peer: there's no central
-bus. So far peers exchange the handles each hosts; mail between them
-comes next.
+bus. So far peers exchange the handles each hosts, each list only when
+the other side lacks it: when it changes (a registration, or a project
+found or gone in the minutely rescan of `ai.path`), when a peer is
+reached again, and otherwise just a digest every five minutes. Mail
+between them comes next.
 
 ```
 arcana node init laptop --listen 192.168.1.10:19119   # once per machine

@@ -130,6 +130,55 @@ describe Arcana::Node::Runtime do
     end
   end
 
+  it "sends a list only when the peer lacks it, and otherwise just digests, at each heartbeat" do
+    two_machines do |root, projects|
+      project(projects, "alpha")
+      a, b = File.join(root, "a"), File.join(root, "b")
+      pa, pb = free_port, free_port
+      ka = make_node(a, "laptop", pa)
+      kb = make_node(b, "server", pb)
+      node_cmd(a, "peer", "server", "http://127.0.0.1:#{pb}", kb)
+      node_cmd(b, "peer", "laptop", "http://127.0.0.1:#{pa}", ka)
+      na = Arcana::Node::Runtime.load(a).not_nil!
+      nb = Arcana::Node::Runtime.load(b).not_nil!
+      na.log = nil
+      nb.log = nil
+      nb.start
+      begin
+        sleep 50.milliseconds
+        server = na.config.peers["server"]
+        na.exchange(server).should be_nil
+        {na.lists_taken, nb.lists_taken}.should eq({1, 1})
+
+        # Nothing changed: digests only, both ways
+        na.exchange(server).should be_nil
+        {na.lists_taken, nb.lists_taken}.should eq({1, 1})
+
+        # A project comes: laptop's list goes, server's doesn't come back
+        project(projects, "gamma")
+        na.rescan
+        na.exchange(server).should be_nil
+        {na.lists_taken, nb.lists_taken}.should eq({1, 2})
+        Arcana::Node.lists(nb.config, b)["laptop"].handles.map(&.handle).should eq(["@alpha", "@gamma"])
+
+        # server lost laptop's list: it says so, and gets it whole
+        File.delete(File.join(b, "peers", "laptop.json"))
+        na.exchange(server).should be_nil
+        nb.lists_taken.should eq(3)
+
+        # A turn calls a peer only when due: not now, but after a heartbeat
+        asked = nb.requests
+        na.tick
+        nb.requests.should eq(asked)
+        na.tick(Time.utc + Arcana::Node::HEARTBEAT)
+        nb.requests.should eq(asked + 1)
+        nb.lists_taken.should eq(3)
+      ensure
+        nb.stop
+      end
+    end
+  end
+
   it "is refused by a node that doesn't list it as a peer" do
     two_machines do |root, _|
       a, b = File.join(root, "a"), File.join(root, "b")
@@ -166,7 +215,8 @@ describe Arcana::Node::Runtime do
       begin
         sleep 50.milliseconds
         client = HTTP::Client.new("127.0.0.1", pb)
-        body = {node: "laptop", handles: [] of String}.to_json
+        none = [] of Arcana::Node::Hosted
+        body = Arcana::Node::Request.new("laptop", Arcana::Node.digest(none), nil, none).to_json
         r = client.post("/peer/handles", body: body)
         r.status_code.should eq(401)
         r.body.should contain("must be signed")
@@ -178,9 +228,13 @@ describe Arcana::Node::Runtime do
         Arcana::Key.verify(kb, r.headers["Arcana-Signature"], Arcana::Node.reply_proof(headers["Arcana-Nonce"], r.body)).should be_true
         client.post("/peer/handles", headers: headers, body: body).body.should contain("seen already")
 
-        lying = {node: "other", handles: [] of String}.to_json
+        lying = Arcana::Node::Request.new("other", Arcana::Node.digest(none), nil, none).to_json
         headers = Arcana::Signing.sign_request(Arcana::Node.key(a), "POST", bus, "/peer/handles", lying)
         client.post("/peer/handles", headers: headers, body: lying).body.should contain("listed here for laptop, not other")
+
+        wrong = Arcana::Node::Request.new("laptop", "0000000000000000", nil, none).to_json
+        headers = Arcana::Signing.sign_request(Arcana::Node.key(a), "POST", bus, "/peer/handles", wrong)
+        client.post("/peer/handles", headers: headers, body: wrong).body.should contain("doesn't match its digest")
 
         client.get("/directory").status_code.should eq(404)
 
