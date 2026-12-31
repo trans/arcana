@@ -430,9 +430,10 @@ module Arcana
     record Outgoing, sender : String, to : String, topic : String, id : String,
       re : String?, iso : String, message : String, inbox_name : String
 
-    # Sends a message over the Arcana bus: nil once the bus has it, else
-    # why not.
-    alias BusSend = Proc(Outgoing, String?)
+    # Sends a message over the Arcana bus: {nil, nil} once the bus has
+    # it, {nil, node} once this machine's node holds it for the peer node
+    # that hosts its address, and {why not, nil} otherwise.
+    alias BusSend = Proc(Outgoing, {String?, String?})
 
     # An inbox file's or post's text: header lines, a blank line, then
     # the message.
@@ -554,6 +555,7 @@ module Arcana
       m = Outgoing.new(sender, to, topic, id, re, iso, message, inbox_name)
 
       post = nil
+      node = nil
       if to.starts_with?('#')
         post, why = post_to(dest, m)
         unless post
@@ -561,9 +563,12 @@ module Arcana
           return
         end
       elsif dir.nil?
-        if why = bus.try &.call(m)
-          io.puts "left in the outbox: #{name}: #{why}"
-          return
+        if b = bus
+          why, node = b.call(m)
+          if why
+            io.puts "left in the outbox: #{name}: #{why}"
+            return
+          end
         end
       elsif !has_id?(dest, id) && !has_id?(File.join(dir, ".ai", "mail", "received"), id)
         # Deliver, unless an earlier run did and stopped before filing it
@@ -597,6 +602,9 @@ module Arcana
       elsif dir
         wait_for_receipt(box, id, to, dir, name)
         io.puts "delivered: #{name} to #{to}"
+      elsif node
+        # Held by this machine's node until the peer has it
+        io.puts "delivered: #{name} to #{to} on node #{node}"
       else
         # No receipt: nothing on the bus tells yet when a message is read
         io.puts "delivered: #{name} to #{to} over the Arcana bus"
@@ -631,14 +639,14 @@ module Arcana
           body["signature"] = JSON.parse({key: sig.key, sig: sig.sig}.to_json)
         end
         status, reply = rest.post("/deliver", body)
-        if status == 200
-          nil
-        elsif status
+        return {nil.as(String?), reply.try(&.["node"]?).try(&.as_s?)} if status == 200
+        why = if status
           said = reply.try(&.["error"]?).try(&.as_s?) || "status #{status}"
           "no project on this machine has the address #{m.to}, and the Arcana bus says: #{said}"
         else
           "no project on this machine has the address #{m.to}, and the Arcana bus can't be reached"
-        end.as(String?)
+        end
+        {why.as(String?), nil.as(String?)}
       end
     end
 

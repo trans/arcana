@@ -752,8 +752,11 @@ rescue node_error : Arcana::Error
   nil
 end
 if node_runtime = node
+  node_runtime.bus = bus
   node_runtime.start
   node_runtime.run
+  # Mail for a handle a peer hosts goes to that peer
+  server.forwarder = ->(envelope : Arcana::Envelope) { node_runtime.forward(envelope) }
   # A registration may change what this node hosts: tell the peers now
   saver = server.state_saver
   server.state_saver = ->{

@@ -16,9 +16,9 @@ module Arcana
   # key, and every reply with the answering node's, so neither side
   # takes a handle list from anyone but a listed peer.
   #
-  # What peers exchange so far is the handles each hosts, with their
-  # projects' public keys, each list only when the other side lacks it
-  # (`Runtime`). Delivering mail between nodes is the next step.
+  # Peers exchange the handles each hosts, with their projects' public
+  # keys, each list only when the other side lacks it (`Runtime`), and
+  # carry mail for each other's handles (`node_mail.cr`).
   #
   # Both files live in the state directory (`ARCANA_STATE_DIR`, by default
   # `~/.arcana`): the config, `node.yml`, and the key, `node.key`.
@@ -47,6 +47,12 @@ module Arcana
     REPLY = "arcana-peer-reply-1"
 
     HANDLES_PATH = "/peer/handles"
+    MAIL_PATH    = "/peer/mail"
+
+    # How long a node waits before trying an unreachable peer's mail
+    # again, at first and at most: doubling in between.
+    RETRY_FIRST = 5.seconds
+    RETRY_MOST  = 5.minutes
 
     def self.state_dir : String
       ENV["ARCANA_STATE_DIR"]?.presence || File.join(Path.home, ".arcana")
@@ -262,6 +268,14 @@ module Arcana
       @sent = {} of String => String
       @answered = {} of String => Time
       @wake = Channel(Nil).new(1)
+      # Per peer whose mail couldn't go: when to try again, and the wait
+      # before that.
+      @retry_at = {} of String => Time
+      @backoff = {} of String => Time::Span
+      # The bus, for mail from a peer to an agent registered here.
+      property bus : Bus?
+      # Messages this node has filed from peers, for the specs.
+      getter mail_taken = 0
 
       def initialize(@config : Config, @key : Key, @dir : String = Node.state_dir, @directory : Directory? = nil)
       end
@@ -316,12 +330,15 @@ module Arcana
           loop do
             begin
               tick
+              flush
             rescue ex
               @log.try &.puts("Node: #{ex.message}")
             end
+            wait = rescan_every
+            @retry_at.each_value { |t| wait = {wait, {t - Time.utc, 10.milliseconds}.max}.min }
             select
             when @wake.receive
-            when timeout(rescan_every)
+            when timeout(wait)
             end
           end
         end
@@ -354,6 +371,8 @@ module Arcana
           @failing[peer.name] = why
         elsif @failing.delete(peer.name)
           @log.try &.puts("Node: peer #{peer.name}: reached again")
+          @retry_at.delete(peer.name) # its mail goes now
+          @backoff.delete(peer.name)
         end
         why
       end
@@ -363,37 +382,48 @@ module Arcana
       private def call(peer : Peer, own : Array(Hosted), d : String, full : Bool) : String?
         known = Node.lists(@config, @dir)[peer.name]?.try { |l| Node.digest(l.handles) }
         body = Request.new(name, d, known, full ? own : nil).to_json
+        r, why = post(peer, HANDLES_PATH, body)
+        unless r
+          @sent.delete(peer.name) # it may come back without it
+          return why
+        end
+        why = check_reply(peer, r, d)
+        return why if why
+        @answered[peer.name] = Time.utc
+        nil
+      end
+
+      # Posts `body` to `peer`'s listener at `path`, signed with this
+      # node's key: the reply's body once its signature shows it is
+      # `peer`'s, else nil and why not.
+      private def post(peer : Peer, path : String, body : String) : {String?, String?}
         uri = URI.parse(peer.url)
         bus = "#{uri.host}:#{uri.port || 80}"
-        headers = Signing.sign_request(@key, "POST", bus, HANDLES_PATH, body)
+        headers = Signing.sign_request(@key, "POST", bus, path, body)
         headers["Content-Type"] = "application/json"
         client = nil
         begin
           client = HTTP::Client.new(uri)
           client.connect_timeout = 5.seconds
           client.read_timeout = 10.seconds
-          r = client.post(HANDLES_PATH, headers: headers, body: body)
-          why = check_reply(peer, headers[Signing::NONCE_HEADER], r, d)
-          return why if why
-          @answered[peer.name] = Time.utc
-          nil
+          r = client.post(path, headers: headers, body: body)
+          unless r.status.ok?
+            said = (JSON.parse(r.body)["error"]?.try(&.as_s?) rescue nil) || r.status.to_s
+            return {nil, "it refused this node: #{said}"}
+          end
+          sig = r.headers[Signing::SIGNATURE_HEADER]? || return {nil, "its reply isn't signed"}
+          return {nil, "its reply is signed with a key other than the one listed for it"} unless r.headers[Signing::KEY_HEADER]? == peer.key
+          return {nil, "its reply's signature doesn't match its key"} unless Key.verify(peer.key, sig, Node.reply_proof(headers[Signing::NONCE_HEADER], r.body))
+          {r.body, nil}
         rescue ex : IO::Error | Socket::Error
-          @sent.delete(peer.name) # it may come back without it
-          "can't reach it at #{peer.url}: #{ex.message}"
+          {nil, "can't reach it at #{peer.url}: #{ex.message}"}
         ensure
           client.try(&.close)
         end
       end
 
-      private def check_reply(peer : Peer, nonce : String, r : HTTP::Client::Response, d : String) : String?
-        unless r.status.ok?
-          said = (JSON.parse(r.body)["error"]?.try(&.as_s?) rescue nil) || r.status.to_s
-          return "it refused this node: #{said}"
-        end
-        sig = r.headers[Signing::SIGNATURE_HEADER]? || return "its reply isn't signed"
-        return "its reply is signed with a key other than the one listed for it" unless r.headers[Signing::KEY_HEADER]? == peer.key
-        return "its reply's signature doesn't match its key" unless Key.verify(peer.key, sig, Node.reply_proof(nonce, r.body))
-        reply = Reply.from_json(r.body)
+      private def check_reply(peer : Peer, body : String, d : String) : String?
+        reply = Reply.from_json(body)
         return "it calls itself #{reply.node}, not #{peer.name}" unless reply.node == peer.name
         if handles = reply.handles
           return "its list doesn't match its digest" unless Node.digest(handles) == reply.digest
@@ -410,11 +440,12 @@ module Arcana
         "its reply isn't a node's: #{ex.message}"
       end
 
-      # Answers a peer's request on the listener.
+      # Answers a peer's request on the listener: only signed requests
+      # from listed peers, each once, to the peer routes.
       def handle(ctx : HTTP::Server::Context) : Nil
         req = ctx.request
-        unless req.method == "POST" && req.path == HANDLES_PATH
-          return refuse(ctx, :not_found, "a node's listener answers only its peers' #{HANDLES_PATH}")
+        unless req.method == "POST" && req.path.in?(HANDLES_PATH, MAIL_PATH)
+          return refuse(ctx, :not_found, "a node's listener answers only its peers' #{HANDLES_PATH} and #{MAIL_PATH}")
         end
         body = req.body.try(&.gets_to_end) || ""
         host = req.headers["Host"]? || ""
@@ -427,31 +458,46 @@ module Arcana
         peer = @config.peer_by_key(signed.key) ||
                return refuse(ctx, :forbidden, "#{signed.key} isn't the key of a peer of node #{name}")
         return refuse(ctx, :unauthorized, "that request was seen already") unless @nonces.fresh?(signed.nonce)
-        q = Request.from_json(body)
         @requests += 1
-        unless q.node == peer.name
-          return refuse(ctx, :forbidden, "that key is listed here for #{peer.name}, not #{q.node}")
+        claimed = JSON.parse(body)["node"]?.try(&.as_s?)
+        unless claimed == peer.name
+          return refuse(ctx, :forbidden, "that key is listed here for #{peer.name}, not #{claimed}")
         end
+        if @failing.delete(peer.name)
+          @log.try &.puts("Node: peer #{peer.name}: reached again")
+          @retry_at.delete(peer.name)
+          @backoff.delete(peer.name)
+        end
+        answer = req.path == MAIL_PATH ? take_mail(peer, body) : answer_handles(peer, body)
+        ctx.response.content_type = "application/json"
+        ctx.response.headers[Signing::KEY_HEADER] = @key.public_key
+        ctx.response.headers[Signing::SIGNATURE_HEADER] = @key.sign(Node.reply_proof(signed.nonce, answer))
+        ctx.response.print answer
+      rescue ex : Refused
+        refuse(ctx, :bad_request, ex.message)
+      rescue ex : Error
+        refuse(ctx, :service_unavailable, ex.message)
+      rescue ex : JSON::ParseException | JSON::SerializableError | TypeCastError | KeyError
+        refuse(ctx, :bad_request, "not a node's request: #{ex.message}")
+      end
+
+      # The reply to a peer's handle list request.
+      private def answer_handles(peer : Peer, body : String) : String
+        q = Request.from_json(body)
         if handles = q.handles
-          return refuse(ctx, :bad_request, "that list doesn't match its digest") unless Node.digest(handles) == q.digest
+          raise Refused.new("that list doesn't match its digest") unless Node.digest(handles) == q.digest
           Node.save_list(List.new(peer.name, handles), @dir)
           @lists_taken += 1
         end
         held = Node.lists(@config, @dir)[peer.name]?
         have = !held.nil? && Node.digest(held.handles) == q.digest
-        if @failing.delete(peer.name)
-          @log.try &.puts("Node: peer #{peer.name}: reached again")
-        end
         own = list
         d = Node.digest(own)
-        reply = Reply.new(name, d, have, q.known == d ? nil : own).to_json
-        ctx.response.content_type = "application/json"
-        ctx.response.headers[Signing::KEY_HEADER] = @key.public_key
-        ctx.response.headers[Signing::SIGNATURE_HEADER] = @key.sign(Node.reply_proof(signed.nonce, reply))
-        ctx.response.print reply
-      rescue ex : JSON::ParseException | JSON::SerializableError
-        refuse(ctx, :bad_request, "not a node's request: #{ex.message}")
+        Reply.new(name, d, have, q.known == d ? nil : own).to_json
       end
+
+      # A request refused as malformed (400, unsigned).
+      class Refused < Exception; end
 
       private def refuse(ctx : HTTP::Server::Context, status : HTTP::Status, message : String?) : Nil
         ctx.response.status = status
@@ -528,6 +574,11 @@ module Arcana
           c.peers.keys.sort.each do |n|
             p = c.peers[n]
             heard = lists[n]?.try { |l| "heard from #{l.at.to_s("%Y-%m-%d %H:%M:%SZ")}, #{l.handles.size} handle#{l.handles.size == 1 ? "" : "s"}" } || "not heard from yet"
+            waiting = Spool.waiting(n, dir)
+            unless waiting.empty?
+              since = Time.unix_ms(File.basename(waiting.first).split('-', 2)[0].to_i64? || 0)
+              heard += "; #{waiting.size} message#{waiting.size == 1 ? "" : "s"} waiting for it since #{since.to_s("%Y-%m-%d %H:%M:%SZ")}"
+            end
             output.puts "  %-12s %s  (%s)" % {n, p.url, heard}
           end
         end

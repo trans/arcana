@@ -37,6 +37,12 @@ module Arcana
     # code-registered zombies across restarts.
     property state_saver : Proc(Nil)? = nil
 
+    # Takes mail for an address with no mailbox here to the peer node
+    # that hosts it, when this machine is a node (`Node::Runtime#forward`):
+    # {the peer, nil} once held for it, {nil, nil} when no peer hosts the
+    # address, {nil, why} when it can't go.
+    property forwarder : Proc(Envelope, {String?, String?})? = nil
+
     # Optional event recorder for auth failures and server lifecycle.
     property events : Events::Backend?
 
@@ -518,6 +524,21 @@ module Arcana
         parsed = JSON.parse(ctx.request.body.not_nil!)
         envelope = envelope_from_json(parsed, ctx)
         failed_addr = envelope.to
+
+        # Mail for a handle another node hosts: its node carries it there.
+        # The node checks the sender is one it hosts, signed by its key.
+        if !@bus.has_mailbox?(envelope.to) && (forward = @forwarder)
+          peer, why = forward.call(envelope)
+          if why
+            ctx.response.status = HTTP::Status::NOT_FOUND
+            ctx.response.print({error: why}.to_json)
+            return
+          elsif peer
+            ctx.response.print({ok: true, node: peer}.to_json)
+            return
+          end
+        end
+
         check_sender!(envelope.from)
         timeout_ms = parsed.int("timeout_ms", 30_000)
         timeout = timeout_ms.milliseconds

@@ -179,6 +179,133 @@ describe Arcana::Node::Runtime do
     end
   end
 
+  it "carries mail to a peer, filed in its project's inbox once, and bounces what the peer refuses" do
+    two_machines do |root, projects|
+      alpha = project(projects, "alpha")
+      beta = project(projects, "beta")
+      akey = Arcana::AgentConfig.load(alpha).key.not_nil!
+      a, b = File.join(root, "a"), File.join(root, "b")
+      pa, pb = free_port, free_port
+      ka = make_node(a, "laptop", pa)
+      kb = make_node(b, "server", pb)
+      node_cmd(a, "peer", "server", "http://127.0.0.1:#{pb}", kb)
+      node_cmd(b, "peer", "laptop", "http://127.0.0.1:#{pa}", ka)
+      na = Arcana::Node::Runtime.load(a).not_nil!
+      nb = Arcana::Node::Runtime.load(b).not_nil!
+      na.log = nil
+      nb.log = nil
+      nb.start
+      letter = ->(from : String, to : String, id : String) do
+        Arcana::Envelope.new(from: from, to: to, subject: "hello-there", id: id,
+          payload: JSON.parse(%({"text":"Hi.\\n"})))
+      end
+      inbox = ->(dir : String) { Dir.children(File.join(dir, ".ai", "mail", "inbox")).sort }
+      begin
+        sleep 50.milliseconds
+        na.exchange(na.config.peers["server"]).should be_nil
+
+        # Held for server, which hosts @beta (as each node here hosts both)
+        na.forward(letter.call("@alpha", "@beta", "abcdef12").signed(akey)).should eq({"server", nil})
+        Arcana::Node::Spool.waiting("server", a).size.should eq(1)
+        node_cmd(a)[1].should contain("1 message waiting for it since")
+        na.flush
+        Arcana::Node::Spool.waiting("server", a).should be_empty
+        nb.mail_taken.should eq(1)
+        got = inbox.call(beta)
+        got.size.should eq(1)
+        got[0].should match(/\A\d{8}-\d{6}Z-@alpha--hello-there-abcdef12\.md\z/)
+        text = File.read(File.join(beta, ".ai", "mail", "inbox", got[0]))
+        text.should contain("From: @alpha\nTo: @beta\n")
+        text.should contain("Subject: hello-there\nId: abcdef12\nVia: arcana\n\nHi.\n")
+
+        # Sent again (a retry): filed once
+        na.forward(letter.call("@alpha", "@beta", "abcdef12").signed(akey))
+        na.flush
+        inbox.call(beta).size.should eq(1)
+
+        # What this node won't take
+        na.forward(letter.call("@alpha", "@beta", "abcdef13")).should eq({nil, "the message isn't signed with @alpha's key"})
+        na.forward(letter.call("@ghost", "@beta", "abcdef14"))[1].not_nil!.should contain("@ghost isn't a handle node laptop hosts")
+        na.forward(letter.call("@alpha", "@nobody", "abcdef15")).should eq({nil, nil})
+
+        # What server refuses goes back to its sender as a notice
+        Arcana::Node::Spool.add("server", letter.call("@alpha", "@nobody", "abcdef16").signed(akey), a)
+        forged = Arcana::Key.generate
+        Arcana::Node::Spool.add("server", letter.call("@alpha", "@beta", "abcdef17").signed(forged), a)
+        na.flush
+        Arcana::Node::Spool.waiting("server", a).should be_empty
+        notices = inbox.call(alpha)
+        notices.size.should eq(2)
+        notices.each(&.[17].should(eq('#')))
+        said = notices.map { |n| File.read(File.join(alpha, ".ai", "mail", "inbox", n)) }.join
+        said.should contain("Node server refused your message abcdef16 to @nobody (hello-there): no project or agent on node server has the address @nobody.")
+        said.should contain("refused your message abcdef17 to @beta (hello-there): it isn't signed with @alpha's key, as node laptop lists it.")
+        inbox.call(beta).size.should eq(1)
+      ensure
+        nb.stop
+      end
+
+      # server down: the mail waits, tried again only once due
+      na.forward(letter.call("@alpha", "@beta", "abcdef18").signed(akey)).should eq({"server", nil})
+      na.flush
+      Arcana::Node::Spool.waiting("server", a).size.should eq(1)
+      na.failing("server").not_nil!.should contain("can't reach it")
+      nb = Arcana::Node::Runtime.load(b).not_nil!
+      nb.log = nil
+      nb.start
+      begin
+        sleep 50.milliseconds
+        na.flush
+        Arcana::Node::Spool.waiting("server", a).size.should eq(1)
+        na.flush(Time.utc + Arcana::Node::RETRY_FIRST)
+        Arcana::Node::Spool.waiting("server", a).should be_empty
+        inbox.call(beta).size.should eq(2)
+      ensure
+        nb.stop
+      end
+    end
+  end
+
+  it "takes mail the bus has no mailbox for to the node, for the peer that hosts its address" do
+    two_machines do |root, projects|
+      alpha = project(projects, "alpha")
+      project(projects, "beta")
+      akey = Arcana::AgentConfig.load(alpha).key.not_nil!
+      a, b = File.join(root, "a"), File.join(root, "b")
+      pa, pb = free_port, free_port
+      ka = make_node(a, "laptop", pa)
+      kb = make_node(b, "server", pb)
+      node_cmd(a, "peer", "server", "http://127.0.0.1:#{pb}", kb)
+      node_cmd(b, "peer", "laptop", "http://127.0.0.1:#{pa}", ka)
+      na = Arcana::Node::Runtime.load(a).not_nil!
+      nb = Arcana::Node::Runtime.load(b).not_nil!
+      na.log = nil
+      nb.log = nil
+      nb.start
+      port = free_port
+      server = Arcana::Server.new(Arcana::Bus.new, Arcana::Directory.new, host: "127.0.0.1", port: port)
+      server.forwarder = ->(e : Arcana::Envelope) { na.forward(e) }
+      server.start_in_background
+      begin
+        na.exchange(na.config.peers["server"]).should be_nil
+        e = Arcana::Envelope.new(from: "@alpha", to: "@beta", subject: "hi", id: "0badcafe",
+          payload: JSON.parse(%({"text":"Hi."}))).signed(akey)
+        client = HTTP::Client.new("127.0.0.1", port)
+        r = client.post("/deliver", headers: HTTP::Headers{"Content-Type" => "application/json"}, body: e.to_json)
+        JSON.parse(r.body)["node"].should eq("server")
+        Arcana::Node::Spool.waiting("server", a).size.should eq(1)
+
+        r = client.post("/deliver", headers: HTTP::Headers{"Content-Type" => "application/json"},
+          body: Arcana::Envelope.new(from: "@alpha", to: "@beta", id: "0badcaff", payload: JSON.parse(%({"text":"x"}))).to_json)
+        r.status_code.should eq(404)
+        r.body.should contain("isn't signed with @alpha's key")
+      ensure
+        server.stop
+        nb.stop
+      end
+    end
+  end
+
   it "is refused by a node that doesn't list it as a peer" do
     two_machines do |root, _|
       a, b = File.join(root, "a"), File.join(root, "b")
